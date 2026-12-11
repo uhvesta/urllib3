@@ -3,6 +3,7 @@ from __future__ import annotations
 import http.client as httplib
 import queue
 import ssl
+import threading
 import typing
 from http.client import HTTPException
 from queue import Empty
@@ -527,6 +528,105 @@ class TestConnectionPool:
             pool.close()
         except AttributeError:
             pytest.fail("Pool of the ConnectionPool is None and has no attribute get.")
+
+    def test_put_conn_concurrent_close(self) -> None:
+        pool = HTTPConnectionPool(host="localhost", maxsize=1, block=False)
+        conn = pool._get_conn()
+        old_pool_queue = pool.pool
+        assert old_pool_queue is not None
+
+        closed = False
+        orig_close = conn.close
+
+        def track_close() -> None:
+            nonlocal closed
+            closed = True
+            orig_close()
+
+        conn.close = track_close  # type: ignore[method-assign]
+        errors: list[BaseException] = []
+
+        def put_worker() -> None:
+            try:
+                pool._put_conn(conn)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def close_worker() -> None:
+            try:
+                pool.close()
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=put_worker)
+        t2 = threading.Thread(target=close_worker)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        assert errors == []
+        assert pool.pool is None
+        assert closed is True
+        with pytest.raises(Empty):
+            old_pool_queue.get(block=False)
+
+    def test_put_conn_full_nonblocking_concurrent_close(self) -> None:
+        pool = HTTPConnectionPool(host="localhost", maxsize=1, block=False)
+        conn1 = pool._get_conn()
+        conn2 = pool._get_conn()
+        pool._put_conn(conn1)
+
+        errors: list[BaseException] = []
+
+        def put_worker() -> None:
+            try:
+                pool._put_conn(conn2)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def close_worker() -> None:
+            try:
+                pool.close()
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=put_worker)
+        t2 = threading.Thread(target=close_worker)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        assert errors == []
+        assert pool.pool is None
+
+    def test_pool_close_concurrent(self) -> None:
+        pool = HTTPConnectionPool(host="localhost", maxsize=2, block=False)
+        conn1 = pool._get_conn()
+        conn2 = pool._get_conn()
+        pool._put_conn(conn1)
+        pool._put_conn(conn2)
+
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(2)
+
+        def close_worker() -> None:
+            try:
+                barrier.wait()
+                pool.close()
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=close_worker)
+        t2 = threading.Thread(target=close_worker)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        assert errors == []
+        assert pool.pool is None
 
     def test_pool_timeouts(self) -> None:
         with HTTPConnectionPool(host="localhost") as pool:
