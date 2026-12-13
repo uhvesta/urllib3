@@ -130,6 +130,54 @@ class RecentlyUsedContainer(typing.Generic[_KT, _VT], typing.MutableMapping[_KT,
         if self.dispose_func:
             self.dispose_func(value)
 
+    @typing.overload
+    def pop(self, key: _KT) -> _VT: ...
+
+    @typing.overload
+    def pop(self, key: _KT, default: _DT) -> _VT | _DT: ...
+
+    def pop(
+        self, key: _KT, default: _Sentinel | _DT = _Sentinel.not_passed
+    ) -> _VT | _DT:
+        with self.lock:
+            try:
+                value = self._container.pop(key)
+            except KeyError:
+                if default is _Sentinel.not_passed:
+                    raise
+                return default
+
+        if self.dispose_func:
+            self.dispose_func(value)
+        return value
+
+    @typing.overload
+    def setdefault(
+        self: RecentlyUsedContainer[_KT, _VT | None], key: _KT, default: None = None
+    ) -> _VT | None: ...
+
+    @typing.overload
+    def setdefault(self, key: _KT, default: _VT) -> _VT: ...
+
+    def setdefault(self, key: _KT, default: _VT | None = None) -> _VT | None:
+        evicted_item = None
+        with self.lock:
+            try:
+                item = self._container[key]
+                self._container.move_to_end(key)
+                return item
+            except KeyError:
+                # Insert before evicting so maxsize == 0 works consistently.
+                value = typing.cast(_VT, default)
+                self._container[key] = value
+                if len(self._container) > self._maxsize:
+                    evicted_item = self._container.popitem(last=False)
+
+        if evicted_item is not None and self.dispose_func:
+            _, evicted_value = evicted_item
+            self.dispose_func(evicted_value)
+        return value
+
     def __len__(self) -> int:
         with self.lock:
             return len(self._container)

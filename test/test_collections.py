@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import typing
 
 import pytest
@@ -141,6 +142,124 @@ class TestLRUContainer:
 
         with pytest.raises(NotImplementedError):
             d.__iter__()
+
+    def test_concurrent_pop_with_default(self) -> None:
+        d: Container[str, str] = Container(5)
+        d["k"] = "v"
+        results: list[str | None] = []
+        results_lock = threading.Lock()
+        barrier = threading.Barrier(2)
+
+        def worker() -> None:
+            barrier.wait()
+            val = d.pop("k", None)
+            with results_lock:
+                results.append(val)
+
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        assert results.count("v") == 1
+        assert results.count(None) == 1
+        assert len(d) == 0
+
+    def test_concurrent_pop_and_setitem(self) -> None:
+        old_obj = object()
+        new_obj = object()
+        disposed: list[object] = []
+        disposed_lock = threading.Lock()
+
+        def dispose_func(item: object) -> None:
+            with disposed_lock:
+                disposed.append(item)
+
+        d: Container[str, object] = Container(5, dispose_func=dispose_func)
+        d["k"] = old_obj
+        popped: list[object] = []
+        barrier = threading.Barrier(2)
+
+        def popper() -> None:
+            barrier.wait()
+            popped.append(d.pop("k"))
+
+        def setter() -> None:
+            barrier.wait()
+            d["k"] = new_obj
+
+        t1 = threading.Thread(target=popper)
+        t2 = threading.Thread(target=setter)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        assert len(popped) == 1
+        remaining = d.get("k")
+        if remaining is new_obj:
+            assert popped[0] is old_obj
+            assert disposed == [old_obj]
+        else:
+            assert remaining is None
+            assert popped[0] is new_obj
+            assert len(disposed) == 2
+            assert set(disposed) == {old_obj, new_obj}
+
+    def test_setdefault(self) -> None:
+        evicted: list[int] = []
+        d: Container[int, int] = Container(2, dispose_func=evicted.append)
+
+        assert d.setdefault(1, 10) == 10
+        assert d.setdefault(2, 20) == 20
+        # Accessing key 1 via setdefault returns existing value and refreshes LRU order.
+        assert d.setdefault(1, 99) == 10
+        assert evicted == []
+
+        # Adding a new key evicts the least recently used key (2, not 1).
+        assert d.setdefault(3, 30) == 30
+        assert evicted == [20]
+        assert list(d._container.keys()) == [1, 3]
+
+        d0: Container[int, int] = Container(0, dispose_func=evicted.append)
+        assert d0.setdefault(1, 40) == 40
+        assert len(d0) == 0
+        assert evicted == [20, 40]
+
+    def test_concurrent_setdefault(self) -> None:
+        obj1 = object()
+        obj2 = object()
+        disposed: list[object] = []
+        disposed_lock = threading.Lock()
+
+        def dispose_func(item: object) -> None:
+            with disposed_lock:
+                disposed.append(item)
+
+        d: Container[str, object] = Container(5, dispose_func=dispose_func)
+        results: list[object] = []
+        results_lock = threading.Lock()
+        barrier = threading.Barrier(2)
+
+        def worker(val: object) -> None:
+            barrier.wait()
+            res = d.setdefault("k", val)
+            with results_lock:
+                results.append(res)
+
+        t1 = threading.Thread(target=worker, args=(obj1,))
+        t2 = threading.Thread(target=worker, args=(obj2,))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        assert len(results) == 2
+        assert results[0] is results[1]
+        assert d["k"] is results[0]
+        assert disposed == []
 
 
 class NonMappingHeaderContainer:
