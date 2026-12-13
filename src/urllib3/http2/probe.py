@@ -29,16 +29,17 @@ class _HTTP2ProbeCache:
             except KeyError:
                 self._cache_locks[key] = threading.RLock()
                 self._cache_values[key] = None
+            key_lock = self._cache_locks[key]
 
         # If the value is unknown, we acquire the lock to signal
         # to the requesting thread that the probe is in progress
         # or that the current thread needs to return their findings.
-        key_lock = self._cache_locks[key]
         key_lock.acquire()
         try:
-            # If the by the time we get the lock the value has been
+            # If by the time we get the lock the value has been
             # updated we want to return the updated value.
-            value = self._cache_values[key]
+            with self._lock:
+                value = self._cache_values[key]
 
         # In case an exception like KeyboardInterrupt is raised here.
         except BaseException as e:  # Defensive:
@@ -57,15 +58,19 @@ class _HTTP2ProbeCache:
         self, host: str, port: int, supports_http2: bool | None
     ) -> None:
         key = (host, port)
-        key_lock = self._cache_locks[key]
-        with key_lock:  # Uses an RLock, so can be locked again from same thread.
-            if supports_http2 is None and self._cache_values[key] is not None:
-                raise ValueError(
-                    "Cannot reset HTTP/2 support for origin after value has been set."
-                )  # Defensive: not expected in normal usage
+        with self._lock:
+            key_lock = self._cache_locks[key]
+        try:
+            with key_lock:  # Uses an RLock, so can be locked again from same thread.
+                with self._lock:
+                    if supports_http2 is None and self._cache_values[key] is not None:
+                        raise ValueError(
+                            "Cannot reset HTTP/2 support for origin after value has been set."
+                        )  # Defensive: not expected in normal usage
 
-        self._cache_values[key] = supports_http2
-        key_lock.release()
+                    self._cache_values[key] = supports_http2
+        finally:
+            key_lock.release()
 
     def _values(self) -> dict[tuple[str, int], bool | None]:
         """This function is for testing purposes only. Gets the current state of the probe cache"""
