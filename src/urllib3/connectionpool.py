@@ -4,6 +4,7 @@ import errno
 import logging
 import queue
 import sys
+import threading
 import typing
 import warnings
 import weakref
@@ -216,6 +217,7 @@ class HTTPConnectionPool(ConnectionPool, RequestMethods):
             self.pool.put(None)
 
         # These are mostly for testing and debugging purposes.
+        self._stats_lock = threading.Lock()
         self.num_connections = 0
         self.num_requests = 0
         self.conn_kw = conn_kw
@@ -243,10 +245,12 @@ class HTTPConnectionPool(ConnectionPool, RequestMethods):
         """
         Return a fresh :class:`HTTPConnection`.
         """
-        self.num_connections += 1
+        with self._stats_lock:
+            self.num_connections += 1
+            num_connections = self.num_connections
         log.debug(
             "Starting new HTTP connection (%d): %s:%s",
-            self.num_connections,
+            num_connections,
             self.host,
             self.port or "80",
         )
@@ -458,7 +462,8 @@ class HTTPConnectionPool(ConnectionPool, RequestMethods):
             Enforce content length checking. Body returned by server must match
             value of Content-Length header, if present. Otherwise, raise error.
         """
-        self.num_requests += 1
+        with self._stats_lock:
+            self.num_requests += 1
 
         timeout_obj = self._get_timeout(timeout)
         timeout_obj.start_connect()
@@ -1066,10 +1071,12 @@ class HTTPSConnectionPool(HTTPConnectionPool):
         """
         Return a fresh :class:`urllib3.connection.HTTPConnection`.
         """
-        self.num_connections += 1
+        with self._stats_lock:
+            self.num_connections += 1
+            num_connections = self.num_connections
         log.debug(
             "Starting new HTTPS connection (%d): %s:%s",
-            self.num_connections,
+            num_connections,
             self.host,
             self.port or "443",
         )

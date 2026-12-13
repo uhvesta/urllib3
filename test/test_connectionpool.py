@@ -3,6 +3,7 @@ from __future__ import annotations
 import http.client as httplib
 import queue
 import ssl
+import threading
 import typing
 from http.client import HTTPException
 from queue import Empty
@@ -903,3 +904,51 @@ class TestConnectionPool:
             "http://[fe80::1%251]:8080/next?x=%23",
             "http://[fe80::1%251]:8080/next?x=%23",
         ]
+
+    @pytest.mark.parametrize("pool_cls", [HTTPConnectionPool, HTTPSConnectionPool])
+    def test_concurrent_counter_increments(
+        self, pool_cls: type[HTTPConnectionPool]
+    ) -> None:
+        class FakeConn:
+            is_closed = False
+            is_connected = True
+            is_verified = True
+            proxy = None
+            has_connected_to_proxy = False
+            timeout: float | None = None
+
+            def __init__(self, **kwargs: typing.Any) -> None:
+                pass
+
+            def request(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+                pass
+
+            def getresponse(self) -> HTTPResponse:
+                return HTTPResponse(status=200, preload_content=False)
+
+            def close(self) -> None:
+                pass
+
+        class FakePool(pool_cls):  # type: ignore[valid-type, misc]
+            ConnectionCls = FakeConn  # type: ignore[assignment]
+
+        num_threads = 3
+        barrier = threading.Barrier(num_threads)
+
+        def worker(pool: HTTPConnectionPool) -> None:
+            barrier.wait()
+            resp = pool.urlopen("GET", "/", retries=False, preload_content=False)
+            assert resp.status == 200
+
+        with FakePool(host="localhost", maxsize=1, block=False) as pool:
+            threads = [
+                threading.Thread(target=worker, args=(pool,))
+                for _ in range(num_threads)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            assert pool.num_connections == num_threads
+            assert pool.num_requests == num_threads
