@@ -3,6 +3,7 @@ from __future__ import annotations
 import http.client as httplib
 import queue
 import ssl
+import threading
 import typing
 from http.client import HTTPException
 from queue import Empty
@@ -527,6 +528,49 @@ class TestConnectionPool:
             pool.close()
         except AttributeError:
             pytest.fail("Pool of the ConnectionPool is None and has no attribute get.")
+
+    def test_blocking_get_conn_unblocks_on_close(self) -> None:
+        pool = HTTPConnectionPool(host="localhost", maxsize=1, block=True)
+        # Exhaust the single slot so subsequent blocking _get_conn() calls wait.
+        conn = pool._get_conn()
+        old_pool_queue = pool.pool
+        assert old_pool_queue is not None
+
+        errors: list[BaseException] = []
+        results: list[object] = []
+        lock = threading.Lock()
+
+        def waiter() -> None:
+            try:
+                c = pool._get_conn()
+                with lock:
+                    results.append(c)
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+
+        def closer() -> None:
+            pool.close()
+            pool._put_conn(conn)
+
+        t1 = threading.Thread(target=waiter, daemon=True)
+        t2 = threading.Thread(target=waiter, daemon=True)
+        t_close = threading.Thread(target=closer, daemon=True)
+        t1.start()
+        t2.start()
+        t_close.start()
+
+        t_close.join(timeout=2)
+        t1.join(timeout=2)
+        t2.join(timeout=2)
+
+        assert not t1.is_alive(), "Waiter thread 1 deadlocked in _get_conn() after close()"
+        assert not t2.is_alive(), "Waiter thread 2 deadlocked in _get_conn() after close()"
+        assert results == [], f"Expected ClosedPoolError, got connections: {results}"
+        assert len(errors) == 2
+        assert all(isinstance(err, ClosedPoolError) for err in errors)
+        with pytest.raises(Empty):
+            old_pool_queue.get(block=False)
 
     def test_pool_timeouts(self) -> None:
         with HTTPConnectionPool(host="localhost") as pool:

@@ -4,6 +4,7 @@ import errno
 import logging
 import queue
 import sys
+import threading
 import typing
 import warnings
 import weakref
@@ -62,6 +63,7 @@ log = logging.getLogger(__name__)
 
 _TYPE_TIMEOUT = typing.Union[Timeout, float, _TYPE_DEFAULT, None]
 _DEFAULT_QUEUE_CLASS = queue.LifoQueue
+_CLOSED_POOL_SENTINEL: typing.Final[object] = object()
 
 
 # Pool objects
@@ -206,6 +208,8 @@ class HTTPConnectionPool(ConnectionPool, RequestMethods):
 
         self.pool: queue.LifoQueue[typing.Any] | None = self._new_pool_queue(maxsize)
         self.block = block
+        self._close_lock = threading.Lock()
+        self._waiting_for_conn = 0
 
         self.proxy = _proxy
         self.proxy_headers = _proxy_headers or {}
@@ -272,12 +276,24 @@ class HTTPConnectionPool(ConnectionPool, RequestMethods):
             :prop:`.block` is ``True``.
         """
         conn = None
+        pool: queue.LifoQueue[typing.Any] | None
+        blocking_registered = False
 
-        if self.pool is None:
-            raise ClosedPoolError(self, "Pool is closed.")
+        if self.block:
+            with self._close_lock:
+                pool = self.pool
+                if pool is None:
+                    raise ClosedPoolError(self, "Pool is closed.")
+                self._waiting_for_conn += 1
+                blocking_registered = True
+        else:
+            pool = self.pool
+            if pool is None:
+                raise ClosedPoolError(self, "Pool is closed.")
 
+        is_closed = False
         try:
-            conn = self.pool.get(block=self.block, timeout=timeout)
+            conn = pool.get(block=self.block, timeout=timeout)
 
         except AttributeError:  # self.pool is None
             raise ClosedPoolError(self, "Pool is closed.") from None  # Defensive:
@@ -289,6 +305,29 @@ class HTTPConnectionPool(ConnectionPool, RequestMethods):
                     "Pool is empty and a new connection can't be opened due to blocking mode.",
                 ) from None
             pass  # Oh well, we'll create a new connection then
+
+        finally:
+            if blocking_registered:
+                conn_to_close = None
+                with self._close_lock:
+                    self._waiting_for_conn -= 1
+                    is_closed = self.pool is None
+                    if is_closed:
+                        if conn is not None and conn is not _CLOSED_POOL_SENTINEL:
+                            conn_to_close = conn
+                            conn = None
+                        if self._waiting_for_conn > 0:
+                            try:
+                                pool.put(_CLOSED_POOL_SENTINEL, block=False)
+                            except queue.Full:
+                                pass
+                        else:
+                            _close_pool_connections(pool)
+                if conn_to_close is not None:
+                    conn_to_close.close()
+
+        if is_closed or conn is _CLOSED_POOL_SENTINEL:
+            raise ClosedPoolError(self, "Pool is closed.")
 
         # If this is a persistent connection, check if it got disconnected
         if conn and is_connection_dropped(conn):
@@ -565,13 +604,22 @@ class HTTPConnectionPool(ConnectionPool, RequestMethods):
         """
         Close all pooled connections and disable the pool.
         """
-        if self.pool is None:
-            return
-        # Disable access to the pool
-        old_pool, self.pool = self.pool, None
+        with self._close_lock:
+            if self.pool is None:
+                return
+            # Disable access to the pool
+            old_pool, self.pool = self.pool, None
 
         # Close all the HTTPConnections in the pool.
         _close_pool_connections(old_pool)
+
+        # Wake any threads currently blocked in _get_conn(block=True).
+        with self._close_lock:
+            if self._waiting_for_conn > 0:
+                try:
+                    old_pool.put(_CLOSED_POOL_SENTINEL, block=False)
+                except queue.Full:
+                    pass
 
     def is_same_host(self, url: str) -> bool:
         """
@@ -1220,7 +1268,7 @@ def _close_pool_connections(pool: queue.LifoQueue[typing.Any]) -> None:
     try:
         while True:
             conn = pool.get(block=False)
-            if conn:
+            if conn and conn is not _CLOSED_POOL_SENTINEL:
                 conn.close()
     except queue.Empty:
         pass  # Done.
